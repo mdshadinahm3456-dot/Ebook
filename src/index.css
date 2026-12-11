@@ -1,0 +1,70 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-bengali: "Hind Siliguri", "Anek Bangla", sans-serif;
+    --font-display: "Plus Jakarta Sans", "Hind Siliguri", "Anek Bangla", sans-serif;
+    --font-serif-num: "Playfair Display", Georgia, serif;
+    --accent-gold: #FDAC09;
+  }
+
+  html {
+    scroll-behavior: smooth;
+    font-family: var(--font-bengali);
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-serif-price {
+  font-family: var(--font-serif-num);
+}
+
+/* Hide scrollbars cleanly for horizontal chapter carousel */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@keyframes bookFloatSlow {
+  0%,
+  100% {
+    transform: translateY(0px) rotate(-1.5deg);
+  }
+  50% {
+    transform: translateY(-10px) rotate(1deg);
+  }
+}
+
+.animate-book-float {
+  animation: bookFloatSlow 5.5s ease-in-out infinite;
+}
+
+@keyframes badgePulseRotate {
+  0%,
+  100% {
+    transform: rotate(-6deg) scale(1);
+  }
+  50% {
+    transform: rotate(2deg) scale(1.05);
+  }
+}
+
+.animate-badge-pulse {
+  animation: badgePulseRotate 4.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .animate-book-float,
+  .animate-badge-pulse {
+    animation: none;
+  }
+}

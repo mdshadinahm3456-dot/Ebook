@@ -1,0 +1,6 @@
+{
+  "name": "The Practical AI Handbook — 2027 Edition",
+  "description": "বাংলায় AI শেখা, AI Tools পরিচিতি ও বাস্তব ব্যবহার নিয়ে ১৩৫ পৃষ্ঠার প্র্যাকটিক্যাল ই-বুক।",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
