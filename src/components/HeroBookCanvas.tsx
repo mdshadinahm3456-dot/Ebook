@@ -1,6 +1,6 @@
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
-import { ContactShadows, Environment, Lightformer, RoundedBox, useTexture } from '@react-three/drei';
+import { ContactShadows, Environment, Lightformer, RoundedBox } from '@react-three/drei';
 import * as THREE from 'three';
 import { ebookConfig } from '../config/ebookConfig';
 import type { BookFace } from './HeroBookFallback';
@@ -14,6 +14,7 @@ export interface HeroBookCanvasProps {
   onFaceChange?: (face: BookFace) => void;
   onUserInteract?: () => void;
   onContextLost?: () => void;
+  onTextureError?: () => void;
 }
 
 const _isSoftwareGl = (() => {
@@ -83,6 +84,55 @@ function detectVisibleFace(angleRad: number): BookFace {
   return 'front';
 }
 
+function isSameOriginUrl(url: string): boolean {
+  if (url.startsWith('/') || url.startsWith('./') || url.startsWith('data:') || url.startsWith('blob:')) {
+    return true;
+  }
+  try {
+    return new URL(url, window.location.href).origin === window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
+function loadImageElement(url: string, withCors: boolean): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    if (withCors && !url.startsWith('data:') && !url.startsWith('blob:')) {
+      img.crossOrigin = 'anonymous';
+    }
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error(`Image load failed: ${url}`));
+    img.src = url;
+  });
+}
+
+async function loadResilientTexture(
+  url: string,
+  maxAniso: number,
+): Promise<{ texture: THREE.Texture; revokeUrl?: string }> {
+  let img: HTMLImageElement;
+  let revokeUrl: string | undefined;
+
+  try {
+    img = await loadImageElement(url, !isSameOriginUrl(url));
+  } catch {
+    const response = await fetch(url, { credentials: 'include' });
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status} for ${url}`);
+    }
+    const blob = await response.blob();
+    revokeUrl = URL.createObjectURL(blob);
+    img = await loadImageElement(revokeUrl, false);
+  }
+
+  const texture = new THREE.Texture(img);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = maxAniso;
+  texture.needsUpdate = true;
+  return { texture, revokeUrl };
+}
+
 interface BookMeshInnerProps {
   dragRef: React.MutableRefObject<{
     isDragging: boolean;
@@ -97,6 +147,7 @@ interface BookMeshInnerProps {
   scrollProgress: number;
   compact: boolean;
   onFaceChange?: (face: BookFace) => void;
+  onTextureError?: () => void;
 }
 
 function BookMesh({
@@ -105,62 +156,115 @@ function BookMesh({
   scrollProgress,
   compact,
   onFaceChange,
+  onTextureError,
 }: BookMeshInnerProps) {
   const groupRef = useRef<THREE.Group>(null);
   const introStartRef = useRef<number | null>(null);
   const lastReportedFaceRef = useRef<BookFace>('back');
-  const { gl } = useThree();
+  const onTextureErrorRef = useRef(onTextureError);
+  onTextureErrorRef.current = onTextureError;
+  const { gl, invalidate } = useThree();
 
   const { width, height, thickness } = ebookConfig.bookSize;
-
-  const [frontTex, spineTex, backTex] = useTexture([
-    ebookConfig.bookImages.front,
-    ebookConfig.bookImages.spine,
-    ebookConfig.bookImages.back,
-  ]);
-
   const maxAniso = gl.capabilities.getMaxAnisotropy();
 
-  const coverMaterials = useMemo(() => {
-    const setupTex = (tex: THREE.Texture) => {
-      tex.colorSpace = THREE.SRGBColorSpace;
-      tex.anisotropy = maxAniso;
-      tex.needsUpdate = true;
+  const [textures, setTextures] = useState<{
+    front: THREE.Texture;
+    spine: THREE.Texture;
+    back: THREE.Texture;
+  } | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const objectUrls: string[] = [];
+    const createdTextures: THREE.Texture[] = [];
+
+    Promise.all([
+      loadResilientTexture(ebookConfig.bookImages.front, maxAniso),
+      loadResilientTexture(ebookConfig.bookImages.spine, maxAniso),
+      loadResilientTexture(ebookConfig.bookImages.back, maxAniso),
+    ])
+      .then(([frontRes, spineRes, backRes]) => {
+        if (cancelled) {
+          frontRes.texture.dispose();
+          spineRes.texture.dispose();
+          backRes.texture.dispose();
+          if (frontRes.revokeUrl) URL.revokeObjectURL(frontRes.revokeUrl);
+          if (spineRes.revokeUrl) URL.revokeObjectURL(spineRes.revokeUrl);
+          if (backRes.revokeUrl) URL.revokeObjectURL(backRes.revokeUrl);
+          return;
+        }
+
+        [frontRes, spineRes, backRes].forEach((item) => {
+          createdTextures.push(item.texture);
+          if (item.revokeUrl) objectUrls.push(item.revokeUrl);
+          gl.initTexture(item.texture);
+        });
+
+        setTextures({
+          front: frontRes.texture,
+          spine: spineRes.texture,
+          back: backRes.texture,
+        });
+        invalidate();
+      })
+      .catch(() => {
+        if (!cancelled) {
+          onTextureErrorRef.current?.();
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      createdTextures.forEach((tex) => tex.dispose());
+      objectUrls.forEach((u) => URL.revokeObjectURL(u));
     };
+  }, [gl, invalidate, maxAniso]);
 
-    setupTex(frontTex);
-    setupTex(spineTex);
-    setupTex(backTex);
-
+  const coverMaterials = useMemo(() => {
     const hiddenMat = new THREE.MeshBasicMaterial({ visible: false });
+    if (!textures) {
+      const placeholderMat = new THREE.MeshStandardMaterial({
+        color: '#08163A',
+        roughness: 0.4,
+        metalness: 0.05,
+      });
+      return [hiddenMat, placeholderMat, hiddenMat, hiddenMat, placeholderMat, placeholderMat];
+    }
+
     const frontMat = new THREE.MeshStandardMaterial({
-      map: frontTex,
+      map: textures.front,
       roughness: 0.4,
       metalness: 0.05,
     });
     const spineMat = new THREE.MeshStandardMaterial({
-      map: spineTex,
+      map: textures.spine,
       roughness: 0.4,
       metalness: 0.05,
     });
     const backMat = new THREE.MeshStandardMaterial({
-      map: backTex,
+      map: textures.back,
       roughness: 0.4,
       metalness: 0.05,
     });
 
     // BoxGeometry face order: 0:+x right, 1:-x left(spine), 2:+y top, 3:-y bottom, 4:+z front, 5:-z back
     return [hiddenMat, spineMat, hiddenMat, hiddenMat, frontMat, backMat];
-  }, [frontTex, spineTex, backTex, maxAniso]);
+  }, [textures]);
 
   const pagesTexture = useMemo(() => createCreamPagesTexture(), []);
 
   useEffect(() => {
     return () => {
       coverMaterials.forEach((m) => m.dispose());
+    };
+  }, [coverMaterials]);
+
+  useEffect(() => {
+    return () => {
       pagesTexture.dispose();
     };
-  }, [coverMaterials, pagesTexture]);
+  }, [pagesTexture]);
 
   useFrame((state, delta) => {
     const group = groupRef.current;
@@ -352,6 +456,7 @@ export default function HeroBookCanvas({
   onFaceChange,
   onUserInteract,
   onContextLost,
+  onTextureError,
 }: HeroBookCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [isGrabbing, setIsGrabbing] = useState(false);
@@ -511,6 +616,7 @@ export default function HeroBookCanvas({
             scrollProgress={scrollProgress}
             compact={compact}
             onFaceChange={onFaceChange}
+            onTextureError={onTextureError}
           />
         </Suspense>
 

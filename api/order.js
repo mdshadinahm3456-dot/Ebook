@@ -86,10 +86,8 @@ export default async function handler(req, res) {
 
   const tgToken = process.env.TG_TOKEN;
   const tgChatId = process.env.TG_CHAT_ID;
-  const supabaseUrl = process.env.SUPABASE_URL;
-  const supabaseServiceKey = process.env.SUPABASE_SERVICE_KEY;
 
-  if (!tgToken || !tgChatId || !supabaseUrl || !supabaseServiceKey) {
+  if (!tgToken || !tgChatId) {
     return res.status(503).json({
       ok: false,
       message: 'সার্ভার কনফিগারেশন এখনো সম্পন্ন হয়নি। দয়া করে WhatsApp-এ অর্ডার করুন।',
@@ -97,9 +95,7 @@ export default async function handler(req, res) {
   }
 
   const orderId = `PB-${Math.floor(100000 + Math.random() * 900000)}`;
-  const firstName = name.split(/\s+/)[0].slice(0, 60);
   const packageLabel = PACKAGE_LABELS[pkg] || pkg || 'মূল ই-বুক (PDF)';
-  const createdAt = new Date().toISOString();
 
   const telegramLines = [
     '🛒 <b>নতুন অর্ডার — PorteBoi</b>',
@@ -143,33 +139,6 @@ export default async function handler(req, res) {
       return res.status(502).json({
         ok: false,
         message: 'অর্ডার নোটিফিকেশন পাঠাতে সমস্যা হয়েছে। একটু পরে আবার চেষ্টা করুন।',
-      });
-    }
-
-    const baseSupabaseUrl = supabaseUrl.replace(/\/$/, '');
-    const sbResponse = await fetch(`${baseSupabaseUrl}/rest/v1/orders`, {
-      method: 'POST',
-      headers: {
-        apikey: supabaseServiceKey,
-        Authorization: `Bearer ${supabaseServiceKey}`,
-        'Content-Type': 'application/json',
-        Prefer: 'return=minimal',
-      },
-      body: JSON.stringify({
-        order_id: orderId,
-        first_name: firstName,
-        city,
-        package: packageLabel,
-        created_at: createdAt,
-        status: 'pending',
-        show_public: showPublic,
-      }),
-    });
-
-    if (!sbResponse.ok) {
-      return res.status(502).json({
-        ok: false,
-        message: 'অর্ডার সংরক্ষণ করতে সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন বা WhatsApp করুন।',
       });
     }
 

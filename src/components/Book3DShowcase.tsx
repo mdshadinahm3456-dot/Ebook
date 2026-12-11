@@ -165,6 +165,7 @@ export function Book3DShowcase({ variant = 'hero' }: Book3DShowcaseProps) {
               onFaceChange={setActiveFace}
               onUserInteract={handleUserDrag}
               onContextLost={() => setContextLost(true)}
+              onTextureError={() => setContextLost(true)}
             />
           </Suspense>
         </BookErrorBoundary>
