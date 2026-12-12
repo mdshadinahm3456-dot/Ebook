@@ -70,6 +70,32 @@ export const toBengaliDigits = (input: string | number): string => {
   return String(input).replace(/\d/g, (d) => bnDigits[Number(d)]);
 };
 
+const bnToEnDigits: Record<string, string> = {
+  '০': '0',
+  '১': '1',
+  '২': '2',
+  '৩': '3',
+  '৪': '4',
+  '৫': '5',
+  '৬': '6',
+  '৭': '7',
+  '৮': '8',
+  '৯': '9',
+};
+
+export const normalizeBdMobile = (input: string): string => {
+  const ascii = String(input ?? '').replace(/[০-৯]/g, (d) => bnToEnDigits[d] ?? d);
+  let digits = ascii.replace(/[\s\-().+]/g, '');
+  if (digits.startsWith('8801') && digits.length === 13) {
+    digits = digits.slice(2);
+  }
+  return digits;
+};
+
+export const isValidBdMobile = (input: string): boolean => {
+  return /^01\d{9}$/.test(normalizeBdMobile(input));
+};
+
 export const ebookConfig = {
   brand: {
     name: 'PorteBoi',

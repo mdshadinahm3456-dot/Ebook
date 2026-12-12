@@ -14,9 +14,30 @@ function cleanText(value, maxLen = 120) {
   return typeof value === 'string' ? value.trim().slice(0, maxLen) : '';
 }
 
+const BN_TO_EN_DIGITS = {
+  '০': '0',
+  '১': '1',
+  '২': '2',
+  '৩': '3',
+  '৪': '4',
+  '৫': '5',
+  '৬': '6',
+  '৭': '7',
+  '৮': '8',
+  '৯': '9',
+};
+
+function normalizeBdPhone(value) {
+  const ascii = cleanText(value, 30).replace(/[০-৯]/g, (d) => BN_TO_EN_DIGITS[d] ?? d);
+  let digits = ascii.replace(/[\s\-().+]/g, '');
+  if (digits.startsWith('8801') && digits.length === 13) {
+    digits = digits.slice(2);
+  }
+  return digits;
+}
+
 function isValidBdPhone(value) {
-  const normalized = cleanText(value, 25).replace(/[\s-]/g, '');
-  return /^(\+?88)?01[3-9]\d{8}$/.test(normalized);
+  return /^01\d{9}$/.test(normalizeBdPhone(value));
 }
 
 export default async function handler(req, res) {
@@ -43,8 +64,8 @@ export default async function handler(req, res) {
   }
 
   const name = cleanText(body.name, 100);
-  const phone = cleanText(body.phone, 25);
-  const whatsapp = cleanText(body.whatsapp, 25);
+  const phone = normalizeBdPhone(body.phone);
+  const whatsapp = cleanText(body.whatsapp, 30) ? normalizeBdPhone(body.whatsapp) : '';
   const email = cleanText(body.email, 160);
   const city = cleanText(body.city, 60) || 'বাংলাদেশ';
   const pkg = cleanText(body.pkg, 80);
@@ -54,7 +75,7 @@ export default async function handler(req, res) {
   const discount = Number.isFinite(Number(body.discount)) ? Math.max(0, Number(body.discount)) : 0;
   const total = Number(body.total);
   const method = body.method === 'nagad' ? 'nagad' : body.method === 'bkash' ? 'bkash' : '';
-  const senderNumber = cleanText(body.senderNumber, 25);
+  const senderNumber = normalizeBdPhone(body.senderNumber);
   const trxId = cleanText(body.trxId, 40).toUpperCase();
   const source = cleanText(body.source, 120) || 'porteboi-landing';
   const showPublic = Boolean(body.showPublic);
@@ -63,10 +84,10 @@ export default async function handler(req, res) {
     return res.status(400).json({ ok: false, message: 'সঠিক পুরো নাম দিন।' });
   }
   if (!isValidBdPhone(phone)) {
-    return res.status(400).json({ ok: false, message: 'সঠিক ১১ সংখ্যার মোবাইল নম্বর দিন।' });
+    return res.status(400).json({ ok: false, message: 'সঠিক ১১ ডিজিটের বাংলাদেশি মোবাইল নম্বর দিন (01XXXXXXXXX)।' });
   }
   if (whatsapp && !isValidBdPhone(whatsapp)) {
-    return res.status(400).json({ ok: false, message: 'সঠিক WhatsApp নম্বর দিন।' });
+    return res.status(400).json({ ok: false, message: 'সঠিক ১১ ডিজিটের WhatsApp নম্বর দিন (01XXXXXXXXX)।' });
   }
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return res.status(400).json({ ok: false, message: 'সঠিক ইমেইল ঠিকানা দিন।' });
@@ -75,7 +96,10 @@ export default async function handler(req, res) {
     return res.status(400).json({ ok: false, message: 'সঠিক পেমেন্ট মাধ্যম নির্বাচন করুন।' });
   }
   if (!isValidBdPhone(senderNumber)) {
-    return res.status(400).json({ ok: false, message: 'যে নম্বর থেকে টাকা পাঠিয়েছেন তার সঠিক ১১ ডিজিট দিন।' });
+    return res.status(400).json({
+      ok: false,
+      message: 'আপনি যে নম্বর থেকে টাকা পাঠিয়েছেন, সেখানে সঠিক ১১ ডিজিটের বাংলাদেশি নম্বর দিন (01XXXXXXXXX)।',
+    });
   }
   if (trxId.length < 8) {
     return res.status(400).json({ ok: false, message: 'কমপক্ষে ৮ অক্ষরের সঠিক TrxID দিন।' });

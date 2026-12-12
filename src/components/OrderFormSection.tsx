@@ -12,7 +12,13 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { ebookConfig, toBengaliDigits, type PackageOption } from '../config/ebookConfig';
+import {
+  ebookConfig,
+  isValidBdMobile,
+  normalizeBdMobile,
+  toBengaliDigits,
+  type PackageOption,
+} from '../config/ebookConfig';
 import { trackInitiateCheckout, trackPurchase } from '../utils/pixel';
 
 interface OrderFormSectionProps {
@@ -161,22 +167,18 @@ export function OrderFormSection({
     if (!name.trim() || name.trim().length < 2) {
       nextErrors.name = 'আপনার পুরো নাম লিখুন';
     }
-    const cleanPhone = phone.replace(/[\s-]/g, '');
-    if (!/^(\+?88)?01[3-9]\d{8}$/.test(cleanPhone)) {
-      nextErrors.phone = 'সঠিক ১১ সংখ্যার মোবাইল নম্বর দিন (যেমন: 017XXXXXXXX)';
+    if (!isValidBdMobile(phone)) {
+      nextErrors.phone = 'সঠিক ১১ ডিজিটের বাংলাদেশি মোবাইল নম্বর দিন (যেমন: 01XXXXXXXXX)';
     }
-    if (whatsapp.trim()) {
-      const cleanWa = whatsapp.replace(/[\s-]/g, '');
-      if (!/^(\+?88)?01[3-9]\d{8}$/.test(cleanWa)) {
-        nextErrors.whatsapp = 'সঠিক ১১ সংখ্যার WhatsApp নম্বর দিন অথবা ফাঁকা রাখুন';
-      }
+    if (whatsapp.trim() && !isValidBdMobile(whatsapp)) {
+      nextErrors.whatsapp = 'সঠিক ১১ ডিজিটের WhatsApp নম্বর দিন অথবা ফাঁকা রাখুন';
     }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
       nextErrors.email = 'ডেলিভারির জন্য একটি সঠিক ইমেইল দিন';
     }
-    const cleanSender = senderNumber.replace(/[\s-]/g, '');
-    if (!/^(\+?88)?01[3-9]\d{8}$/.test(cleanSender)) {
-      nextErrors.senderNumber = 'যে নম্বর থেকে টাকা পাঠিয়েছেন তার সঠিক ১১ ডিজিট লিখুন';
+    if (!isValidBdMobile(senderNumber)) {
+      nextErrors.senderNumber =
+        'সঠিক ১১ ডিজিটের বাংলাদেশি মোবাইল নম্বর দিন (যেমন: 01XXXXXXXXX)';
     }
     if (!trxId.trim() || trxId.trim().length < 8) {
       nextErrors.trxId = 'কমপক্ষে ৮ অক্ষরের সঠিক ট্রানজেকশন আইডি (TrxID) লিখুন';
@@ -193,14 +195,18 @@ export function OrderFormSection({
     setIsSubmitting(true);
     setSubmitError(null);
 
+    const normalizedPhone = normalizeBdMobile(phone);
+    const normalizedWhatsapp = whatsapp.trim() ? normalizeBdMobile(whatsapp) : '';
+    const normalizedSenderNumber = normalizeBdMobile(senderNumber);
+
     try {
       const response = await fetch('/api/order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: name.trim(),
-          phone: phone.trim(),
-          whatsapp: whatsapp.trim(),
+          phone: normalizedPhone,
+          whatsapp: normalizedWhatsapp,
           email: email.trim(),
           city: city.trim() || 'বাংলাদেশ',
           pkg: activePackage.id,
@@ -210,7 +216,7 @@ export function OrderFormSection({
           discount,
           total: totalAmount,
           method: paymentMethod,
-          senderNumber: senderNumber.trim(),
+          senderNumber: normalizedSenderNumber,
           trxId: trxId.trim().toUpperCase(),
           source: typeof window !== 'undefined' ? window.location.pathname : 'landing',
           showPublic,
@@ -732,7 +738,11 @@ export function OrderFormSection({
                     </label>
                     <input
                       id="sender-number"
+                      name="senderNumber"
                       type="tel"
+                      inputMode="tel"
+                      autoComplete="off"
+                      maxLength={18}
                       value={senderNumber}
                       onChange={(e) => {
                         setSenderNumber(e.target.value);
