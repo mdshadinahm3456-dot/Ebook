@@ -1,8 +1,7 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
-  CheckCircle2,
   ChevronDown,
   Copy,
   Info,
@@ -19,11 +18,20 @@ import {
   toBengaliDigits,
   type PackageOption,
 } from '../config/ebookConfig';
+import type { ConfirmedOrderData } from '../types/order';
 import { trackInitiateCheckout, trackPurchase } from '../utils/pixel';
+
+function createIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `idem-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 interface OrderFormSectionProps {
   selectedPackageId: PackageOption['id'];
   onSelectPackage: (id: PackageOption['id']) => void;
+  onOrderConfirmed: (order: ConfirmedOrderData) => void;
 }
 
 type PaymentMethod = 'bkash' | 'nagad';
@@ -76,6 +84,7 @@ function NagadBadgeIcon() {
 export function OrderFormSection({
   selectedPackageId,
   onSelectPackage,
+  onOrderConfirmed,
 }: OrderFormSectionProps) {
   const [orderBumpAdded, setOrderBumpAdded] = useState(false);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('bkash');
@@ -97,16 +106,9 @@ export function OrderFormSection({
   const [errors, setErrors] = useState<FormErrors>({});
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
-  const [copiedOrderId, setCopiedOrderId] = useState(false);
+  const idempotencyKeyRef = useRef<string>(createIdempotencyKey());
 
   const shouldReduceMotion = useReducedMotion();
-
-  const [submittedOrder, setSubmittedOrder] = useState<{
-    orderId: string;
-    packageTitle: string;
-    email: string;
-    total: number;
-  } | null>(null);
 
   const activePackage =
     ebookConfig.order.packages.find((pkg) => pkg.id === selectedPackageId) ??
@@ -137,24 +139,15 @@ export function OrderFormSection({
     }
   };
 
-  const handleCopyOrderId = async () => {
-    if (!submittedOrder) return;
-    try {
-      await navigator.clipboard.writeText(submittedOrder.orderId);
-      setCopiedOrderId(true);
-      window.setTimeout(() => setCopiedOrderId(false), 2200);
-    } catch {
-      setCopiedOrderId(false);
-    }
-  };
-
   const handleSelectMethod = (method: PaymentMethod) => {
     setPaymentMethod(method);
     setMobileStepsOpen(true);
+    idempotencyKeyRef.current = createIdempotencyKey();
   };
 
   const handlePackageChange = (pkg: PackageOption) => {
     onSelectPackage(pkg.id);
+    idempotencyKeyRef.current = createIdempotencyKey();
     trackInitiateCheckout({
       packageId: pkg.id,
       packageName: pkg.title,
@@ -221,6 +214,7 @@ export function OrderFormSection({
           source: typeof window !== 'undefined' ? window.location.pathname : 'landing',
           showPublic,
           website,
+          idempotencyKey: idempotencyKeyRef.current,
         }),
       });
 
@@ -229,7 +223,7 @@ export function OrderFormSection({
         ? await response.json()
         : null;
 
-      if (!response.ok || !payload?.ok) {
+      if (!response.ok || !payload?.ok || !payload?.orderId || !payload?.order) {
         setSubmitError(
           payload?.message ||
             'সার্ভারে অর্ডার পাঠাতে সমস্যা হয়েছে। দয়া করে আবার চেষ্টা করুন অথবা WhatsApp-এ যোগাযোগ করুন।',
@@ -237,20 +231,16 @@ export function OrderFormSection({
         return;
       }
 
-      const confirmedOrderId = String(payload.orderId || '');
+      const confirmedOrder = payload.order as ConfirmedOrderData;
       trackPurchase({
-        orderId: confirmedOrderId,
+        orderId: confirmedOrder.orderId,
         packageId: activePackage.id,
         packageName: activePackage.title,
-        value: totalAmount,
+        value: confirmedOrder.total,
       });
 
-      setSubmittedOrder({
-        orderId: confirmedOrderId,
-        packageTitle: activePackage.title,
-        email: email.trim(),
-        total: totalAmount,
-      });
+      idempotencyKeyRef.current = createIdempotencyKey();
+      onOrderConfirmed(confirmedOrder);
     } catch {
       setSubmitError(
         'নেটওয়ার্ক সমস্যার কারণে অর্ডার সম্পন্ন হয়নি। অনুগ্রহ করে ইন্টারনেট সংযোগ যাচাই করে আবার চেষ্টা করুন।',
@@ -268,86 +258,6 @@ export function OrderFormSection({
   const supportWaUrl = `https://wa.me/${paymentCfg.supportWhatsappNumber}?text=${encodeURIComponent(
     `আসসালামু আলাইকুম ${ebookConfig.brand.name}, আমি ${ebookConfig.book.shortTitle} অর্ডারের পেমেন্ট (${formattedTotalBn}) সম্পর্কে সহায়তা চাই।`,
   )}`;
-
-  if (submittedOrder) {
-    return (
-      <section id="order" className="px-4 sm:px-10 lg:px-14 py-14 lg:py-20">
-        <div className="mx-auto max-w-2xl rounded-[32px] bg-white p-7 sm:p-10 text-center shadow-[0_20px_50px_rgba(11,25,60,0.08)]">
-          <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-emerald-50 text-emerald-600">
-            <CheckCircle2 className="h-9 w-9" aria-hidden="true" />
-          </div>
-          <p className="mt-4 font-display text-xs font-bold uppercase tracking-[0.14em] text-[#D97706]">
-            {ebookConfig.brand.name} · ORDER RECEIVED
-          </p>
-          <h2 className="mt-2 text-2xl sm:text-3xl font-bold text-[#0A0E17]">
-            ধন্যবাদ! {ebookConfig.brand.name} থেকে আপনার কপি ইমেইলে পাঠানো হবে
-          </h2>
-          <p className="mt-3 text-sm sm:text-base leading-relaxed text-slate-600">
-            আপনার অর্ডারটি সফলভাবে গৃহীত হয়েছে। পেমেন্ট যাচাই হওয়ার পর সাধারণত {paymentCfg.deliveryTime} মধ্যেই{' '}
-            <strong className="text-[#0A0E17]">{submittedOrder.email}</strong> ঠিকানায় PDF ডাউনলোড লিংক পৌঁছে যাবে।
-          </p>
-
-          {/* Order ID Copy Box */}
-          <div className="mt-6 flex flex-col sm:flex-row items-center justify-between gap-3 rounded-2xl border border-[#FDAC09]/40 bg-[#FFFBEB] px-5 py-3.5">
-            <div className="text-left">
-              <p className="text-[11px] font-semibold text-slate-500">আপনার অর্ডার আইডি</p>
-              <p className="font-display text-lg font-extrabold text-[#0A0E17] tabular-nums">
-                {submittedOrder.orderId}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={handleCopyOrderId}
-              className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-full bg-[#0A0E17] px-5 py-2 text-xs font-semibold text-white hover:bg-[#0B193C] transition-colors cursor-pointer"
-            >
-              {copiedOrderId ? (
-                <>
-                  <Check className="h-3.5 w-3.5 text-[#FDAC09]" aria-hidden="true" />
-                  <span>কপি হয়েছে ✓</span>
-                </>
-              ) : (
-                <>
-                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>অর্ডার আইডি কপি করুন</span>
-                </>
-              )}
-            </button>
-          </div>
-
-          <div className="mt-4 rounded-2xl bg-[#F5F7FA] p-5 text-left text-sm space-y-2">
-            <div className="flex justify-between gap-3">
-              <span className="text-slate-500">প্ল্যাটফর্ম</span>
-              <span className="font-semibold text-[#0A0E17]">
-                {ebookConfig.brand.name} ({ebookConfig.brand.banglaName})
-              </span>
-            </div>
-            <div className="flex justify-between gap-3">
-              <span className="text-slate-500">প্যাকেজ</span>
-              <span className="font-semibold text-[#0A0E17] text-right">{submittedOrder.packageTitle}</span>
-            </div>
-            <div className="flex justify-between gap-3">
-              <span className="text-slate-500">সর্বমোট পরিশোধ</span>
-              <span className="font-bold text-[#0B193C] tabular-nums">
-                ৳{toBengaliDigits(submittedOrder.total)}
-              </span>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => {
-              setSubmittedOrder(null);
-              setTrxId('');
-              setSubmitError(null);
-            }}
-            className="mt-7 inline-flex min-h-[44px] items-center justify-center rounded-full bg-[#0A0E17] px-7 py-3 text-sm font-semibold text-white hover:bg-[#0B193C] transition-colors cursor-pointer"
-          >
-            আরেকটি অর্ডার করুন
-          </button>
-        </div>
-      </section>
-    );
-  }
 
   const methodList: PaymentMethod[] = ['bkash', 'nagad'];
 
@@ -777,6 +687,7 @@ export function OrderFormSection({
                       value={trxId}
                       onChange={(e) => {
                         setTrxId(e.target.value);
+                        idempotencyKeyRef.current = createIdempotencyKey();
                         if (errors.trxId) {
                           setErrors((prev) => ({ ...prev, trxId: undefined }));
                         }

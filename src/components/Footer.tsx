@@ -26,7 +26,11 @@ function SocialIcon({ id }: { id: string }) {
   );
 }
 
-export function Footer() {
+interface FooterProps {
+  onReturnHome?: () => void;
+}
+
+export function Footer({ onReturnHome }: FooterProps = {}) {
   const whatsappUrl = `https://wa.me/${ebookConfig.contact.whatsappNumber}`;
 
   return (
@@ -36,6 +40,12 @@ export function Footer() {
         <div className="space-y-3">
           <a
             href="#top"
+            onClick={(e) => {
+              if (onReturnHome) {
+                e.preventDefault();
+                onReturnHome();
+              }
+            }}
             className="inline-flex items-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FDAC09] rounded-lg"
           >
             <img
@@ -79,6 +89,9 @@ export function Footer() {
               <li key={item.label}>
                 <a
                   href={item.href}
+                  onClick={() => {
+                    if (onReturnHome) onReturnHome();
+                  }}
                   className="hover:text-[#0A0E17] hover:underline decoration-[#FDAC09] underline-offset-4 transition-colors"
                 >
                   {item.label}
@@ -98,6 +111,9 @@ export function Footer() {
               <li key={item.label}>
                 <a
                   href={item.href}
+                  onClick={() => {
+                    if (onReturnHome) onReturnHome();
+                  }}
                   className="hover:text-[#0A0E17] hover:underline decoration-[#FDAC09] underline-offset-4 transition-colors"
                 >
                   {item.label}

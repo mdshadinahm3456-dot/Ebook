@@ -1,13 +1,38 @@
+import crypto from 'node:crypto';
+import {
+  buildOrderInlineKeyboard,
+  buildStatusFooterHtml,
+  escapeHtml,
+} from './_lib/telegramOrders.js';
+
 const PACKAGE_LABELS = {
   'ebook-only': 'মূল ই-বুক (PDF)',
   'bundle-offer': 'ই-বুক + বোনাস বান্ডেল',
 };
 
-function escapeHtml(value) {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+const IDEMPOTENCY_TTL_MS = 10 * 60 * 1000;
+const recentOrdersCache = new Map();
+
+function pruneRecentOrders(now) {
+  for (const [key, entry] of recentOrdersCache.entries()) {
+    if (now - entry.timestamp > IDEMPOTENCY_TTL_MS) {
+      recentOrdersCache.delete(key);
+    }
+  }
+  while (recentOrdersCache.size > 200) {
+    const oldestKey = recentOrdersCache.keys().next().value;
+    if (!oldestKey) break;
+    recentOrdersCache.delete(oldestKey);
+  }
+}
+
+function maskEmailAddress(email) {
+  const parts = String(email ?? '').split('@');
+  if (parts.length !== 2) return '';
+  const [local, domain] = parts;
+  if (!local || !domain) return '';
+  const visible = local.slice(0, Math.min(2, local.length));
+  return `${visible}***@${domain}`;
 }
 
 function cleanText(value, maxLen = 120) {
@@ -70,24 +95,35 @@ export default async function handler(req, res) {
   const city = cleanText(body.city, 60) || 'বাংলাদেশ';
   const pkg = cleanText(body.pkg, 80);
   const bump = Boolean(body.bump);
-  const bumpPrice = Number.isFinite(Number(body.bumpPrice)) ? Math.max(0, Number(body.bumpPrice)) : 0;
+  const bumpPrice = Number.isFinite(Number(body.bumpPrice))
+    ? Math.max(0, Number(body.bumpPrice))
+    : 0;
   const coupon = cleanText(body.coupon, 40);
-  const discount = Number.isFinite(Number(body.discount)) ? Math.max(0, Number(body.discount)) : 0;
+  const discount = Number.isFinite(Number(body.discount))
+    ? Math.max(0, Number(body.discount))
+    : 0;
   const total = Number(body.total);
   const method = body.method === 'nagad' ? 'nagad' : body.method === 'bkash' ? 'bkash' : '';
   const senderNumber = normalizeBdPhone(body.senderNumber);
   const trxId = cleanText(body.trxId, 40).toUpperCase();
   const source = cleanText(body.source, 120) || 'porteboi-landing';
   const showPublic = Boolean(body.showPublic);
+  const idempotencyKey = cleanText(body.idempotencyKey, 80);
 
   if (name.length < 2) {
     return res.status(400).json({ ok: false, message: 'সঠিক পুরো নাম দিন।' });
   }
   if (!isValidBdPhone(phone)) {
-    return res.status(400).json({ ok: false, message: 'সঠিক ১১ ডিজিটের বাংলাদেশি মোবাইল নম্বর দিন (01XXXXXXXXX)।' });
+    return res.status(400).json({
+      ok: false,
+      message: 'সঠিক ১১ ডিজিটের বাংলাদেশি মোবাইল নম্বর দিন (01XXXXXXXXX)।',
+    });
   }
   if (whatsapp && !isValidBdPhone(whatsapp)) {
-    return res.status(400).json({ ok: false, message: 'সঠিক ১১ ডিজিটের WhatsApp নম্বর দিন (01XXXXXXXXX)।' });
+    return res.status(400).json({
+      ok: false,
+      message: 'সঠিক ১১ ডিজিটের WhatsApp নম্বর দিন (01XXXXXXXXX)।',
+    });
   }
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return res.status(400).json({ ok: false, message: 'সঠিক ইমেইল ঠিকানা দিন।' });
@@ -98,7 +134,8 @@ export default async function handler(req, res) {
   if (!isValidBdPhone(senderNumber)) {
     return res.status(400).json({
       ok: false,
-      message: 'আপনি যে নম্বর থেকে টাকা পাঠিয়েছেন, সেখানে সঠিক ১১ ডিজিটের বাংলাদেশি নম্বর দিন (01XXXXXXXXX)।',
+      message:
+        'আপনি যে নম্বর থেকে টাকা পাঠিয়েছেন, সেখানে সঠিক ১১ ডিজিটের বাংলাদেশি নম্বর দিন (01XXXXXXXXX)।',
     });
   }
   if (trxId.length < 8) {
@@ -110,42 +147,137 @@ export default async function handler(req, res) {
 
   const tgToken = process.env.TG_TOKEN;
   const tgChatId = process.env.TG_CHAT_ID;
+  const supabaseUrl = process.env.SUPABASE_URL;
+  const supabaseServiceKey = process.env.SUPABASE_SERVICE_KEY;
 
-  if (!tgToken || !tgChatId) {
+  if (!tgToken || !tgChatId || !supabaseUrl || !supabaseServiceKey) {
     return res.status(503).json({
       ok: false,
       message: 'সার্ভার কনফিগারেশন এখনো সম্পন্ন হয়নি। দয়া করে WhatsApp-এ অর্ডার করুন।',
     });
   }
 
-  const orderId = `PB-${Math.floor(100000 + Math.random() * 900000)}`;
-  const packageLabel = PACKAGE_LABELS[pkg] || pkg || 'মূল ই-বুক (PDF)';
+  const now = Date.now();
+  pruneRecentOrders(now);
 
-  const telegramLines = [
-    '🛒 <b>নতুন অর্ডার — PorteBoi</b>',
-    `🆔 অর্ডার আইডি: <code>${escapeHtml(orderId)}</code>`,
-    `📚 বই: The Practical AI Handbook — 2027 Edition`,
-    `📦 প্যাকেজ: ${escapeHtml(packageLabel)}`,
-    bump ? `✨ বোনাস অ্যাড-অন: হ্যাঁ (৳${escapeHtml(bumpPrice)})` : '✨ বোনাস অ্যাড-অন: না',
-    coupon ? `🎟️ কুপন: ${escapeHtml(coupon)} (-৳${escapeHtml(discount)})` : null,
-    `💰 মোট টাকা: <b>৳${escapeHtml(total)}</b>`,
-    '',
-    `💳 মাধ্যম: <b>${escapeHtml(method === 'bkash' ? 'bKash (Personal)' : 'Nagad (Personal)')}</b>`,
-    `📱 প্রেরকের নম্বর: <code>${escapeHtml(senderNumber)}</code>`,
-    `🧾 TrxID: <code>${escapeHtml(trxId)}</code>`,
-    '',
-    `👤 নাম: ${escapeHtml(name)}`,
-    `📍 শহর: ${escapeHtml(city)}`,
-    `📞 মোবাইল: <code>${escapeHtml(phone)}</code>`,
-    whatsapp ? `💬 WhatsApp: <code>${escapeHtml(whatsapp)}</code>` : null,
-    `✉️ ইমেইল: ${escapeHtml(email)}`,
-    `👁️ পপ-আপ অনুমতি: ${showPublic ? 'হ্যাঁ' : 'না'}`,
-    `🌐 সোর্স: ${escapeHtml(source)}`,
-  ]
-    .filter(Boolean)
-    .join('\n');
+  const dedupeKey = idempotencyKey
+    ? `idem:${idempotencyKey}`
+    : `trx:${method}:${trxId}`;
+  const cachedOrder = recentOrdersCache.get(dedupeKey);
+  if (cachedOrder && now - cachedOrder.timestamp <= IDEMPOTENCY_TTL_MS) {
+    return res.status(200).json({
+      ok: true,
+      orderId: cachedOrder.order.orderId,
+      order: cachedOrder.order,
+      deduplicated: true,
+    });
+  }
+
+  const orderId = `PB-${crypto.randomInt(100000, 1000000)}`;
+  const trackingToken = crypto.randomBytes(24).toString('hex');
+  const firstName = name.split(/\s+/)[0].slice(0, 60);
+  const packageId = pkg === 'bundle-offer' ? 'bundle-offer' : 'ebook-only';
+  const packageLabel = PACKAGE_LABELS[pkg] || pkg || 'মূল ই-বুক (PDF)';
+  const paymentMethodLabel = method === 'bkash' ? 'bKash (Personal)' : 'Nagad (Personal)';
+  const includedLabel =
+    packageId === 'bundle-offer' || bump
+      ? 'Ebook + 3 Bonus Files'
+      : 'Ebook (PDF, ১৩৫ পৃষ্ঠা)';
+  const createdAt = new Date().toISOString();
+  const baseSupabaseUrl = supabaseUrl.replace(/\/$/, '');
+  const sbHeaders = {
+    apikey: supabaseServiceKey,
+    Authorization: `Bearer ${supabaseServiceKey}`,
+    'Content-Type': 'application/json',
+  };
 
   try {
+    // 1. Permanently persist order in Supabase (non-PII operational record)
+    const sbInsertRes = await fetch(`${baseSupabaseUrl}/rest/v1/orders`, {
+      method: 'POST',
+      headers: {
+        ...sbHeaders,
+        Prefer: 'return=representation',
+      },
+      body: JSON.stringify({
+        order_id: orderId,
+        first_name: firstName,
+        city,
+        package: packageLabel,
+        package_id: packageId,
+        product: 'The Practical AI Handbook',
+        edition: '2027 Edition',
+        format: 'PDF',
+        included: includedLabel,
+        total,
+        payment_method: paymentMethodLabel,
+        created_at: createdAt,
+        updated_at: createdAt,
+        status: 'pending',
+        order_status: 'PENDING',
+        payment_status: 'PENDING',
+        delivery_status: 'PENDING',
+        tracking_token: trackingToken,
+        show_public: showPublic,
+      }),
+    });
+
+    if (!sbInsertRes.ok) {
+      return res.status(502).json({
+        ok: false,
+        message: 'অর্ডার সংরক্ষণ করতে সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন বা WhatsApp করুন।',
+      });
+    }
+
+    // 2. Record initial status history entry
+    await fetch(`${baseSupabaseUrl}/rest/v1/order_status_history`, {
+      method: 'POST',
+      headers: {
+        ...sbHeaders,
+        Prefer: 'return=minimal',
+      },
+      body: JSON.stringify({
+        order_id: orderId,
+        previous_status: 'NEW',
+        new_status: 'PENDING',
+        action: 'CREATE',
+        created_at: createdAt,
+      }),
+    }).catch(() => {});
+
+    // 3. Send Telegram order notification with the 4 Inline Keyboard buttons
+    const statusFooter = buildStatusFooterHtml({
+      paymentStatus: 'PENDING',
+      orderStatus: 'PENDING',
+      deliveryStatus: 'PENDING',
+    });
+
+    const telegramText = [
+      '🛒 <b>PORTEBOI — NEW ORDER</b>',
+      `🆔 অর্ডার আইডি: <code>${escapeHtml(orderId)}</code>`,
+      `📚 বই: The Practical AI Handbook — 2027 Edition`,
+      `📦 প্যাকেজ: ${escapeHtml(packageLabel)}`,
+      bump ? `✨ বোনাস অ্যাড-অন: হ্যাঁ (৳${escapeHtml(bumpPrice)})` : '✨ বোনাস অ্যাড-অন: না',
+      coupon ? `🎟️ কুপন: ${escapeHtml(coupon)} (-৳${escapeHtml(discount)})` : null,
+      `💰 মোট টাকা: <b>৳${escapeHtml(total)}</b>`,
+      '',
+      `💳 মাধ্যম: <b>${escapeHtml(paymentMethodLabel)}</b>`,
+      `📱 প্রেরকের নম্বর: <code>${escapeHtml(senderNumber)}</code>`,
+      `🧾 TrxID: <code>${escapeHtml(trxId)}</code>`,
+      '',
+      `👤 নাম: ${escapeHtml(name)}`,
+      `📍 শহর: ${escapeHtml(city)}`,
+      `📞 মোবাইল: <code>${escapeHtml(phone)}</code>`,
+      whatsapp ? `💬 WhatsApp: <code>${escapeHtml(whatsapp)}</code>` : null,
+      `✉️ ইমেইল: ${escapeHtml(email)}`,
+      `👁️ পপ-আপ অনুমতি: ${showPublic ? 'হ্যাঁ' : 'না'}`,
+      `🌐 সোর্স: ${escapeHtml(source)}`,
+      '',
+      statusFooter,
+    ]
+      .filter((line) => line !== null)
+      .join('\n');
+
     const tgResponse = await fetch(
       `https://api.telegram.org/bot${tgToken}/sendMessage`,
       {
@@ -153,22 +285,84 @@ export default async function handler(req, res) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           chat_id: tgChatId,
-          text: telegramLines,
+          text: telegramText,
           parse_mode: 'HTML',
+          reply_markup: buildOrderInlineKeyboard(orderId),
         }),
       },
     );
 
     if (!tgResponse.ok) {
+      // Clean up unnotified order so retries remain clean
+      await fetch(
+        `${baseSupabaseUrl}/rest/v1/orders?order_id=eq.${encodeURIComponent(orderId)}`,
+        {
+          method: 'DELETE',
+          headers: sbHeaders,
+        },
+      ).catch(() => {});
+
       return res.status(502).json({
         ok: false,
         message: 'অর্ডার নোটিফিকেশন পাঠাতে সমস্যা হয়েছে। একটু পরে আবার চেষ্টা করুন।',
       });
     }
 
+    const tgJson = await tgResponse.json().catch(() => null);
+    const telegramMessageId = tgJson?.result?.message_id ?? null;
+    const telegramChatId =
+      tgJson?.result?.chat?.id !== undefined ? String(tgJson.result.chat.id) : String(tgChatId);
+
+    if (telegramMessageId !== null) {
+      await fetch(
+        `${baseSupabaseUrl}/rest/v1/orders?order_id=eq.${encodeURIComponent(orderId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            ...sbHeaders,
+            Prefer: 'return=minimal',
+          },
+          body: JSON.stringify({
+            telegram_chat_id: telegramChatId,
+            telegram_message_id: telegramMessageId,
+          }),
+        },
+      ).catch(() => {});
+    }
+
+    const confirmedOrder = {
+      orderId,
+      trackingToken,
+      product: 'The Practical AI Handbook',
+      edition: '2027 Edition',
+      format: 'PDF',
+      included: includedLabel,
+      packageId,
+      packageTitle: packageLabel,
+      total,
+      paymentMethodLabel,
+      paymentStatus: 'Pending Verification',
+      orderStatus: 'PENDING',
+      deliveryStatus: 'PENDING',
+      createdAt,
+      maskedEmail: maskEmailAddress(email),
+    };
+
+    recentOrdersCache.set(dedupeKey, {
+      timestamp: now,
+      order: confirmedOrder,
+    });
+    if (trxId) {
+      recentOrdersCache.set(`trx:${method}:${trxId}`, {
+        timestamp: now,
+        order: confirmedOrder,
+      });
+    }
+
     return res.status(200).json({
       ok: true,
       orderId,
+      order: confirmedOrder,
     });
   } catch {
     return res.status(500).json({
