@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -34,6 +34,10 @@ export function OrderConfirmationPage({
   const [isRefreshing, setIsRefreshing] = useState(false);
   const shouldReduceMotion = useReducedMotion();
 
+  const onOrderUpdatedRef = useRef(onOrderUpdated);
+  onOrderUpdatedRef.current = onOrderUpdated;
+  const isFetchingRef = useRef(false);
+
   const currentOrderStatus: OrderStatusCode = order.orderStatus ?? 'PENDING';
   const isPaymentVerified = order.paymentStatus === 'VERIFIED';
   const isRejected =
@@ -42,7 +46,8 @@ export function OrderConfirmationPage({
   const isProcessing = currentOrderStatus === 'PROCESSING';
 
   const fetchLatestOrderStatus = useCallback(async () => {
-    if (!order.trackingToken || !order.orderId) return;
+    if (!order.trackingToken || !order.orderId || isFetchingRef.current) return;
+    isFetchingRef.current = true;
     setIsRefreshing(true);
     try {
       const response = await fetch(
@@ -54,26 +59,41 @@ export function OrderConfirmationPage({
         ok?: boolean;
         order?: ConfirmedOrderData;
       };
-      if (payload?.ok && payload.order && onOrderUpdated) {
-        onOrderUpdated(payload.order);
+      if (payload?.ok && payload.order && onOrderUpdatedRef.current) {
+        onOrderUpdatedRef.current(payload.order);
       }
     } catch {
       // Ignore transient polling failures
     } finally {
+      isFetchingRef.current = false;
       setIsRefreshing(false);
     }
-  }, [order.orderId, order.trackingToken, onOrderUpdated]);
+  }, [order.orderId, order.trackingToken]);
 
   useEffect(() => {
     if (!order.trackingToken) return;
     void fetchLatestOrderStatus();
 
     if (isDelivered || isRejected) return;
+
     const intervalId = window.setInterval(() => {
       void fetchLatestOrderStatus();
     }, 20000);
 
-    return () => window.clearInterval(intervalId);
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        void fetchLatestOrderStatus();
+      }
+    };
+
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+    };
   }, [order.trackingToken, isDelivered, isRejected, fetchLatestOrderStatus]);
 
   const handleCopyOrderId = async () => {
@@ -119,12 +139,16 @@ export function OrderConfirmationPage({
         ? 'Step 2 — অর্ডার বাতিল হয়েছে'
         : isPaymentVerified || isDelivered
           ? 'Step 2 — পেমেন্ট যাচাই সম্পন্ন'
-          : 'Step 2 — পেমেন্ট যাচাই চলছে',
+          : isProcessing
+            ? 'Step 2 — অর্ডার প্রসেসিং চলছে (পেমেন্ট যাচাইাধীন)'
+            : 'Step 2 — পেমেন্ট যাচাই চলছে',
       description: isRejected
         ? 'পেমেন্ট যাচাইয়ে সমস্যা হওয়ায় অর্ডারটি বাতিল করা হয়েছে। অনুগ্রহ করে WhatsApp-এ যোগাযোগ করুন।'
         : isPaymentVerified || isDelivered
           ? 'আপনার পেমেন্ট সফলভাবে যাচাই ও নিশ্চিত করা হয়েছে।'
-          : 'আপনার দেওয়া Transaction ID ও পেমেন্টের তথ্য যাচাই করা হচ্ছে।',
+          : isProcessing
+            ? 'আপনার অর্ডারটি প্রসেসিং ধাপে রয়েছে এবং পেমেন্ট যাচাই প্রক্রিয়া চলমান আছে।'
+            : 'আপনার দেওয়া Transaction ID ও পেমেন্টের তথ্য যাচাই করা হচ্ছে।',
       state: isRejected
         ? 'rejected'
         : isPaymentVerified || isDelivered
@@ -135,10 +159,14 @@ export function OrderConfirmationPage({
       stepNumber: '৩',
       label: isDelivered
         ? 'Step 3 — ডিজিটাল পণ্য ডেলিভারি সম্পন্ন'
-        : 'Step 3 — ডিজিটাল পণ্য ডেলিভারি',
+        : isProcessing && isPaymentVerified
+          ? 'Step 3 — ডেলিভারির জন্য প্রস্তুত হচ্ছে'
+          : 'Step 3 — ডিজিটাল পণ্য ডেলিভারি',
       description: isDelivered
         ? 'আপনার Ebook ও Bonus Files ইমেইল এবং WhatsApp-এ পাঠানো হয়েছে।'
-        : 'পেমেন্ট নিশ্চিত হওয়ার পর Ebook ও Bonus Files-এর ডাউনলোড লিংক পাঠানো হবে।',
+        : isProcessing && isPaymentVerified
+          ? 'পেমেন্ট নিশ্চিত হয়েছে। খুব দ্রুত আপনার ইমেইল ও WhatsApp-এ Ebook ও Bonus Files পাঠানো হবে।'
+          : 'পেমেন্ট নিশ্চিত হওয়ার পর Ebook ও Bonus Files-এর ডাউনলোড লিংক পাঠানো হবে।',
       state: isDelivered
         ? 'completed'
         : isProcessing && isPaymentVerified
@@ -153,7 +181,9 @@ export function OrderConfirmationPage({
       ? 'অর্ডারটি বাতিল (Rejected) করা হয়েছে।'
       : isProcessing && isPaymentVerified
         ? '🎉 পেমেন্ট যাচাই সম্পন্ন! আপনার অর্ডার প্রসেসিং চলছে।'
-        : '🎉 অভিনন্দন! আপনার অর্ডারটি সফলভাবে গ্রহণ করা হয়েছে।';
+        : isProcessing
+          ? '⏳ আপনার অর্ডারটি প্রসেসিং পর্যায়ে রয়েছে।'
+          : '🎉 অভিনন্দন! আপনার অর্ডারটি সফলভাবে গ্রহণ করা হয়েছে।';
 
   const heroSubMessage = isDelivered
     ? 'আপনার প্রদত্ত ইমেইল ও WhatsApp চেক করুন। Ebook ও Bonus Files-এর ডেলিভারি সম্পন্ন হিসেবে চিহ্নিত হয়েছে।'
@@ -161,7 +191,9 @@ export function OrderConfirmationPage({
       ? 'দুঃখিত, আপনার পেমেন্ট যাচাই করা সম্ভব হয়নি। আপনি টাকা পাঠিয়ে থাকলে অনুগ্রহ করে WhatsApp Support-এ TrxID সহ যোগাযোগ করুন।'
       : isProcessing && isPaymentVerified
         ? 'আপনার পেমেন্ট সফলভাবে কনফার্ম করা হয়েছে। খুব দ্রুত আপনার ইমেইল ও WhatsApp-এ Ebook ও Bonus Files পাঠানো হবে।'
-        : 'আপনার পেমেন্টের তথ্য বর্তমানে যাচাই করা হচ্ছে। যাচাই সম্পন্ন হলে আপনার Ebook এবং সঙ্গে থাকা Bonus Checklist ও Templates ডেলিভারি করা হবে।';
+        : isProcessing
+          ? 'আমাদের টিম আপনার অর্ডারটি প্রসেস করছে এবং প্রদত্ত Transaction ID যাচাই করছে।'
+          : 'আপনার পেমেন্টের তথ্য বর্তমানে যাচাই করা হচ্ছে। যাচাই সম্পন্ন হলে আপনার Ebook এবং সঙ্গে থাকা Bonus Checklist ও Templates ডেলিভারি করা হবে।';
 
   const paymentStatusLabel = isRejected
     ? 'REJECTED'

@@ -52,11 +52,40 @@ async function callTelegram(tgToken, method, payload) {
 
 async function answerCallback(tgToken, callbackQueryId, text, showAlert = false) {
   if (!callbackQueryId) return;
-  await callTelegram(tgToken, 'answerCallbackQuery', {
-    callback_query_id: callbackQueryId,
-    text: String(text || '').slice(0, 190),
-    show_alert: showAlert,
-  }).catch(() => {});
+  try {
+    const res = await callTelegram(tgToken, 'answerCallbackQuery', {
+      callback_query_id: callbackQueryId,
+      text: String(text || '').slice(0, 190),
+      show_alert: showAlert,
+    });
+    if (!res.ok) {
+      console.error(
+        '[api/telegram-webhook] answerCallbackQuery failed:',
+        res.status,
+        res.json?.description || 'unknown_error',
+      );
+    }
+  } catch (err) {
+    console.error(
+      '[api/telegram-webhook] answerCallbackQuery network error:',
+      err instanceof Error ? err.message : 'unknown_error',
+    );
+  }
+}
+
+async function releaseDedupLock(baseSupabaseUrl, sbHeaders, callbackQueryId) {
+  if (!callbackQueryId) return;
+  try {
+    await fetch(
+      `${baseSupabaseUrl}/rest/v1/telegram_callback_dedup?callback_query_id=eq.${encodeURIComponent(callbackQueryId)}`,
+      {
+        method: 'DELETE',
+        headers: sbHeaders,
+      },
+    );
+  } catch {
+    // Best-effort cleanup so transient errors do not lock future retries
+  }
 }
 
 export default async function handler(req, res) {
@@ -65,27 +94,52 @@ export default async function handler(req, res) {
     return res.status(405).json({ ok: false, message: 'Method Not Allowed' });
   }
 
-  const tgToken = process.env.TG_TOKEN;
-  const tgChatId = process.env.TG_CHAT_ID;
-  const tgAdminIdsRaw = process.env.TG_ADMIN_IDS;
-  const tgWebhookSecret = process.env.TG_WEBHOOK_SECRET;
-  const supabaseUrl = process.env.SUPABASE_URL;
-  const supabaseServiceKey = process.env.SUPABASE_SERVICE_KEY;
+  const requiredEnv = {
+    TG_TOKEN: typeof process.env.TG_TOKEN === 'string' ? process.env.TG_TOKEN.trim() : '',
+    TG_CHAT_ID: typeof process.env.TG_CHAT_ID === 'string' ? process.env.TG_CHAT_ID.trim() : '',
+    TG_ADMIN_IDS:
+      typeof process.env.TG_ADMIN_IDS === 'string' ? process.env.TG_ADMIN_IDS.trim() : '',
+    TG_WEBHOOK_SECRET:
+      typeof process.env.TG_WEBHOOK_SECRET === 'string'
+        ? process.env.TG_WEBHOOK_SECRET.trim()
+        : '',
+    SUPABASE_URL:
+      typeof process.env.SUPABASE_URL === 'string' ? process.env.SUPABASE_URL.trim() : '',
+    SUPABASE_SERVICE_KEY:
+      typeof process.env.SUPABASE_SERVICE_KEY === 'string'
+        ? process.env.SUPABASE_SERVICE_KEY.trim()
+        : '',
+  };
 
-  if (
-    !tgToken ||
-    !tgChatId ||
-    !tgAdminIdsRaw ||
-    !tgWebhookSecret ||
-    !supabaseUrl ||
-    !supabaseServiceKey
-  ) {
-    return res.status(503).json({ ok: false, message: 'Webhook configuration incomplete.' });
+  const missingEnvVars = Object.entries(requiredEnv)
+    .filter(([, value]) => value.length === 0)
+    .map(([key]) => key);
+
+  if (missingEnvVars.length > 0) {
+    console.error(
+      '[api/telegram-webhook] Missing or empty environment variables:',
+      missingEnvVars.join(', '),
+    );
+    return res.status(503).json({
+      ok: false,
+      missingEnvVars,
+      message: 'Webhook configuration incomplete.',
+    });
   }
 
+  const tgToken = requiredEnv.TG_TOKEN;
+  const tgChatId = requiredEnv.TG_CHAT_ID;
+  const tgAdminIdsRaw = requiredEnv.TG_ADMIN_IDS;
+  const tgWebhookSecret = requiredEnv.TG_WEBHOOK_SECRET;
+  const supabaseUrl = requiredEnv.SUPABASE_URL;
+  const supabaseServiceKey = requiredEnv.SUPABASE_SERVICE_KEY;
+
   const headerRaw = req.headers['x-telegram-bot-api-secret-token'];
-  const headerToken = Array.isArray(headerRaw) ? headerRaw[0] : headerRaw;
+  const headerToken = (Array.isArray(headerRaw) ? headerRaw[0] : headerRaw || '').trim();
   if (!constantTimeEquals(headerToken, tgWebhookSecret)) {
+    console.error(
+      '[api/telegram-webhook] Unauthorized webhook call: secret token missing or mismatched',
+    );
     return res.status(401).json({ ok: false, message: 'Unauthorized' });
   }
 
@@ -94,10 +148,12 @@ export default async function handler(req, res) {
     try {
       body = JSON.parse(body);
     } catch {
+      console.error('[api/telegram-webhook] Invalid JSON payload');
       return res.status(400).json({ ok: false, message: 'Invalid JSON payload' });
     }
   }
   if (!body || typeof body !== 'object') {
+    console.error('[api/telegram-webhook] Empty or non-object payload');
     return res.status(400).json({ ok: false, message: 'Invalid payload' });
   }
 
@@ -118,6 +174,10 @@ export default async function handler(req, res) {
     adminIds.length === 0 ||
     !adminIds.includes(fromId)
   ) {
+    console.error(
+      '[api/telegram-webhook] Unauthorized admin callback attempt from ID:',
+      Number.isSafeInteger(fromId) ? fromId : 'invalid',
+    );
     await answerCallback(
       tgToken,
       callbackQueryId,
@@ -128,6 +188,7 @@ export default async function handler(req, res) {
   }
 
   if (!message || !isExpectedTelegramChat(message.chat, tgChatId)) {
+    console.error('[api/telegram-webhook] Callback rejected due to chat ID mismatch');
     await answerCallback(tgToken, callbackQueryId, 'অননুমোদিত চ্যাট সোর্স।', true);
     return res.status(200).json({ ok: false, wrongChat: true });
   }
@@ -136,6 +197,7 @@ export default async function handler(req, res) {
     data,
   );
   if (!parsedData) {
+    console.error('[api/telegram-webhook] Invalid callback_data format received');
     await answerCallback(tgToken, callbackQueryId, 'অবৈধ বাটন অ্যাকশন।', true);
     return res.status(200).json({ ok: false, invalidCallbackData: true });
   }
@@ -148,8 +210,41 @@ export default async function handler(req, res) {
     'Content-Type': 'application/json',
   };
 
+  let dedupReserved = false;
+  let patchSucceeded = false;
+
   try {
-    // 1. Persistent duplicate callback check
+    // 1. Load current order record first (transient lookup failure will not lock dedup)
+    const orderRes = await fetch(
+      `${baseSupabaseUrl}/rest/v1/orders?order_id=eq.${encodeURIComponent(orderId)}&limit=1`,
+      { headers: sbHeaders },
+    );
+    if (!orderRes.ok) {
+      console.error('[api/telegram-webhook] Order lookup failed:', orderId, 'HTTP', orderRes.status);
+      await answerCallback(tgToken, callbackQueryId, 'অর্ডার তথ্য লোড করা যায়নি।', true);
+      return res.status(502).json({ ok: false, message: 'Order lookup failed' });
+    }
+
+    const orderRows = await orderRes.json();
+    const order = Array.isArray(orderRows) ? orderRows[0] : null;
+    if (!order) {
+      console.error('[api/telegram-webhook] Order not found in Supabase:', orderId);
+      await answerCallback(tgToken, callbackQueryId, 'অর্ডারটি ডাটাবেসে পাওয়া যায়নি।', true);
+      return res.status(200).json({ ok: false, notFound: true });
+    }
+
+    if (
+      order.telegram_message_id !== null &&
+      order.telegram_message_id !== undefined &&
+      message.message_id !== undefined &&
+      Number(order.telegram_message_id) !== Number(message.message_id)
+    ) {
+      console.error('[api/telegram-webhook] Message ID mismatch for order:', orderId);
+      await answerCallback(tgToken, callbackQueryId, 'মেসেজটি এই অর্ডারের সাথে মিলছে না।', true);
+      return res.status(200).json({ ok: false, messageMismatch: true });
+    }
+
+    // 2. Persistent duplicate callback lock (after lookup succeeds so transient GET errors never lock retries)
     const dedupRes = await fetch(`${baseSupabaseUrl}/rest/v1/telegram_callback_dedup`, {
       method: 'POST',
       headers: {
@@ -176,42 +271,25 @@ export default async function handler(req, res) {
         await answerCallback(tgToken, callbackQueryId, 'এই অ্যাকশন ইতিমধ্যে প্রসেস হয়েছে।', false);
         return res.status(200).json({ ok: true, deduplicated: true });
       }
-      await answerCallback(tgToken, callbackQueryId, 'ডাটাবেস সাময়িক সমস্যা হয়েছে।', true);
+      console.error(
+        '[api/telegram-webhook] Dedup insert failed for order:',
+        orderId,
+        'HTTP',
+        dedupRes.status,
+      );
+      await answerCallback(
+        tgToken,
+        callbackQueryId,
+        'ডাটাবেস সাময়িক সমস্যা হয়েছে, আবার চেষ্টা করুন।',
+        true,
+      );
       return res.status(500).json({ ok: false, message: 'Dedup persistence failed' });
     }
 
-    // 2. Load current order record
-    const orderRes = await fetch(
-      `${baseSupabaseUrl}/rest/v1/orders?order_id=eq.${encodeURIComponent(orderId)}&limit=1`,
-      { headers: sbHeaders },
-    );
-    if (!orderRes.ok) {
-      await answerCallback(tgToken, callbackQueryId, 'অর্ডার তথ্য লোড করা যায়নি।', true);
-      return res.status(502).json({ ok: false, message: 'Order lookup failed' });
-    }
+    dedupReserved = true;
 
-    const orderRows = await orderRes.json();
-    const order = Array.isArray(orderRows) ? orderRows[0] : null;
-    if (!order) {
-      await answerCallback(tgToken, callbackQueryId, 'অর্ডারটি ডাটাবেসে পাওয়া যায়নি।', true);
-      return res.status(200).json({ ok: false, notFound: true });
-    }
-
-    if (
-      order.telegram_message_id !== null &&
-      order.telegram_message_id !== undefined &&
-      message.message_id !== undefined &&
-      Number(order.telegram_message_id) !== Number(message.message_id)
-    ) {
-      await answerCallback(tgToken, callbackQueryId, 'মেসেজটি এই অর্ডারের সাথে মিলছে না।', true);
-      return res.status(200).json({ ok: false, messageMismatch: true });
-    }
-
-    const chatId = message.chat.id;
-    const messageId = message.message_id;
-    const existingPlainText = message.text || '';
-
-    // 3a. 2-step Reject step 1: Show confirmation buttons without changing order state
+    // 3. Validate state transitions
+    let transition = null;
     if (action === 'REJECT') {
       if (order.order_status === 'DELIVERED') {
         await answerCallback(
@@ -226,7 +304,20 @@ export default async function handler(req, res) {
         await answerCallback(tgToken, callbackQueryId, 'এই অর্ডারটি আগেই REJECTED হয়েছে।', true);
         return res.status(200).json({ ok: false, invalidTransition: true });
       }
+    } else if (action !== 'REJECT_NO') {
+      transition = evaluateOrderTransition(order, action);
+      if (!transition.allowed) {
+        await answerCallback(tgToken, callbackQueryId, transition.reason, true);
+        return res.status(200).json({ ok: false, invalidTransition: true });
+      }
+    }
 
+    const chatId = message.chat.id;
+    const messageId = message.message_id;
+    const existingPlainText = message.text || '';
+
+    // 4a. 2-step Reject step 1: Show confirmation buttons without changing order state
+    if (action === 'REJECT') {
       const promptHtml = rebuildTelegramOrderMessageHtml(existingPlainText, {
         paymentStatus: order.payment_status,
         orderStatus: order.order_status,
@@ -236,24 +327,34 @@ export default async function handler(req, res) {
         rejectPromptOrderId: orderId,
       });
 
-      await callTelegram(tgToken, 'editMessageText', {
-        chat_id: chatId,
-        message_id: messageId,
-        text: promptHtml,
-        parse_mode: 'HTML',
-        reply_markup: buildRejectConfirmationKeyboard(orderId),
-      });
+      const [, editRes] = await Promise.all([
+        answerCallback(
+          tgToken,
+          callbackQueryId,
+          'বাতিল করতে CONFIRM REJECTION অথবা ফিরে যেতে CANCEL চাপুন।',
+          false,
+        ),
+        callTelegram(tgToken, 'editMessageText', {
+          chat_id: chatId,
+          message_id: messageId,
+          text: promptHtml,
+          parse_mode: 'HTML',
+          reply_markup: buildRejectConfirmationKeyboard(orderId),
+        }),
+      ]);
 
-      await answerCallback(
-        tgToken,
-        callbackQueryId,
-        'বাতিল করতে CONFIRM REJECTION অথবা ফিরে যেতে CANCEL চাপুন।',
-        false,
-      );
+      if (!editRes.ok) {
+        console.error(
+          '[api/telegram-webhook] editMessageText failed on REJECT prompt:',
+          orderId,
+          editRes.json?.description || editRes.status,
+        );
+      }
+
       return res.status(200).json({ ok: true, awaitingRejectConfirmation: true });
     }
 
-    // 3b. 2-step Reject cancel: Restore normal inline buttons and status footer
+    // 4b. 2-step Reject cancel: Restore normal inline buttons and status footer
     if (action === 'REJECT_NO') {
       const restoredHtml = rebuildTelegramOrderMessageHtml(existingPlainText, {
         paymentStatus: order.payment_status,
@@ -266,36 +367,44 @@ export default async function handler(req, res) {
       const shouldShowButtons =
         order.order_status === 'PENDING' || order.order_status === 'PROCESSING';
 
-      await callTelegram(tgToken, 'editMessageText', {
-        chat_id: chatId,
-        message_id: messageId,
-        text: restoredHtml,
-        parse_mode: 'HTML',
-        reply_markup: shouldShowButtons
-          ? buildOrderInlineKeyboard(orderId)
-          : { inline_keyboard: [] },
-      });
+      const [, editRes] = await Promise.all([
+        answerCallback(tgToken, callbackQueryId, 'বাতিল প্রক্রিয়া স্থগিত করা হয়েছে।', false),
+        callTelegram(tgToken, 'editMessageText', {
+          chat_id: chatId,
+          message_id: messageId,
+          text: restoredHtml,
+          parse_mode: 'HTML',
+          reply_markup: shouldShowButtons
+            ? buildOrderInlineKeyboard(orderId)
+            : { inline_keyboard: [] },
+        }),
+      ]);
 
-      await answerCallback(tgToken, callbackQueryId, 'বাতিল প্রক্রিয়া স্থগিত করা হয়েছে।', false);
+      if (!editRes.ok) {
+        console.error(
+          '[api/telegram-webhook] editMessageText failed on REJECT_NO:',
+          orderId,
+          editRes.json?.description || editRes.status,
+        );
+      }
+
       return res.status(200).json({ ok: true, rejectCancelled: true });
     }
 
-    // 4. Evaluate allowed state transitions (CONFIRM, PROCESSING, DELIVERED, REJECT_YES)
-    const transition = evaluateOrderTransition(order, action);
-    if (!transition.allowed) {
-      await answerCallback(tgToken, callbackQueryId, transition.reason, true);
-      return res.status(200).json({ ok: false, invalidTransition: true });
-    }
-
-    const nowIso = new Date().toISOString();
-    const expectedPaymentStatus = String(order.payment_status || 'PENDING').toUpperCase();
-
     // 5. Atomic compare-and-swap update in Supabase
+    const nowIso = new Date().toISOString();
+    const orderStatusFilter = order.order_status
+      ? `order_status=eq.${encodeURIComponent(String(order.order_status).toUpperCase())}`
+      : 'order_status=is.null';
+    const paymentStatusFilter = order.payment_status
+      ? `payment_status=eq.${encodeURIComponent(String(order.payment_status).toUpperCase())}`
+      : 'payment_status=is.null';
+
     const patchUrl =
       `${baseSupabaseUrl}/rest/v1/orders` +
       `?order_id=eq.${encodeURIComponent(orderId)}` +
-      `&order_status=eq.${encodeURIComponent(transition.previousStatus)}` +
-      `&payment_status=eq.${encodeURIComponent(expectedPaymentStatus)}`;
+      `&${orderStatusFilter}` +
+      `&${paymentStatusFilter}`;
 
     const patchRes = await fetch(patchUrl, {
       method: 'PATCH',
@@ -312,7 +421,20 @@ export default async function handler(req, res) {
     });
 
     if (!patchRes.ok) {
-      await answerCallback(tgToken, callbackQueryId, 'স্ট্যাটাস আপডেট করতে সমস্যা হয়েছে।', true);
+      console.error(
+        '[api/telegram-webhook] Supabase order PATCH failed:',
+        orderId,
+        action,
+        'HTTP',
+        patchRes.status,
+      );
+      await releaseDedupLock(baseSupabaseUrl, sbHeaders, callbackQueryId);
+      await answerCallback(
+        tgToken,
+        callbackQueryId,
+        'স্ট্যাটাস আপডেট করতে সমস্যা হয়েছে, আবার চেষ্টা করুন।',
+        true,
+      );
       return res.status(502).json({ ok: false, message: 'Order update failed' });
     }
 
@@ -328,25 +450,9 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true, staleTransition: true });
     }
 
-    // 6. Save audit trail in order_status_history
-    await fetch(`${baseSupabaseUrl}/rest/v1/order_status_history`, {
-      method: 'POST',
-      headers: {
-        ...sbHeaders,
-        Prefer: 'return=minimal',
-      },
-      body: JSON.stringify({
-        order_id: orderId,
-        previous_status: transition.previousStatus,
-        new_status: transition.newStatus,
-        action: transition.historyAction,
-        admin_telegram_id: fromId,
-        callback_query_id: callbackQueryId,
-        created_at: nowIso,
-      }),
-    }).catch(() => {});
+    patchSucceeded = true;
 
-    // 7. Edit original Telegram order message while keeping order details intact
+    // 6. Immediately answer callback query (stop loading spinner) while persisting history & updating Telegram UI
     const updatedHtml = rebuildTelegramOrderMessageHtml(existingPlainText, {
       paymentStatus: updatedOrder.payment_status,
       orderStatus: updatedOrder.order_status,
@@ -355,17 +461,6 @@ export default async function handler(req, res) {
       adminTelegramId: fromId,
     });
 
-    await callTelegram(tgToken, 'editMessageText', {
-      chat_id: chatId,
-      message_id: messageId,
-      text: updatedHtml,
-      parse_mode: 'HTML',
-      reply_markup: transition.keepButtons
-        ? buildOrderInlineKeyboard(orderId)
-        : { inline_keyboard: [] },
-    });
-
-    // 8. Send a separate channel status update notification (no PII)
     const statusUpdateMessage = [
       `<b>${escapeHtml(transition.notificationTitle)}</b>`,
       `🆔 অর্ডার আইডি: <code>${escapeHtml(orderId)}</code>`,
@@ -376,14 +471,73 @@ export default async function handler(req, res) {
       `🕒 সময়: ${escapeHtml(formatStatusTimestamp(nowIso))}`,
     ].join('\n');
 
-    await callTelegram(tgToken, 'sendMessage', {
-      chat_id: chatId,
-      text: statusUpdateMessage,
-      parse_mode: 'HTML',
-      reply_to_message_id: messageId,
-    }).catch(() => {});
+    const [, historyOutcome, editOutcome, notifyOutcome] = await Promise.allSettled([
+      answerCallback(tgToken, callbackQueryId, transition.notificationTitle, false),
+      fetch(`${baseSupabaseUrl}/rest/v1/order_status_history`, {
+        method: 'POST',
+        headers: {
+          ...sbHeaders,
+          Prefer: 'return=minimal',
+        },
+        body: JSON.stringify({
+          order_id: orderId,
+          previous_status: transition.previousStatus,
+          new_status: transition.newStatus,
+          action: transition.historyAction,
+          admin_telegram_id: fromId,
+          callback_query_id: callbackQueryId,
+          created_at: nowIso,
+        }),
+      }),
+      callTelegram(tgToken, 'editMessageText', {
+        chat_id: chatId,
+        message_id: messageId,
+        text: updatedHtml,
+        parse_mode: 'HTML',
+        reply_markup: transition.keepButtons
+          ? buildOrderInlineKeyboard(orderId)
+          : { inline_keyboard: [] },
+      }),
+      callTelegram(tgToken, 'sendMessage', {
+        chat_id: chatId,
+        text: statusUpdateMessage,
+        parse_mode: 'HTML',
+        reply_to_message_id: messageId,
+      }),
+    ]);
 
-    await answerCallback(tgToken, callbackQueryId, transition.notificationTitle, false);
+    if (historyOutcome.status === 'rejected' || !historyOutcome.value?.ok) {
+      console.error(
+        '[api/telegram-webhook] order_status_history insert failed:',
+        orderId,
+        historyOutcome.status === 'fulfilled' ? historyOutcome.value?.status : 'network_error',
+      );
+    }
+
+    if (
+      editOutcome.status === 'rejected' ||
+      (!editOutcome.value?.ok &&
+        !String(editOutcome.value?.json?.description || '').includes('message is not modified'))
+    ) {
+      console.error(
+        '[api/telegram-webhook] editMessageText failed:',
+        orderId,
+        editOutcome.status === 'fulfilled'
+          ? editOutcome.value?.json?.description || editOutcome.value?.status
+          : 'network_error',
+      );
+    }
+
+    if (notifyOutcome.status === 'rejected' || !notifyOutcome.value?.ok) {
+      console.error(
+        '[api/telegram-webhook] Status notification sendMessage failed:',
+        orderId,
+        notifyOutcome.status === 'fulfilled'
+          ? notifyOutcome.value?.json?.description || notifyOutcome.value?.status
+          : 'network_error',
+      );
+    }
+
     return res.status(200).json({
       ok: true,
       orderId,
@@ -391,8 +545,21 @@ export default async function handler(req, res) {
       paymentStatus: updatedOrder.payment_status,
       deliveryStatus: updatedOrder.delivery_status,
     });
-  } catch {
-    await answerCallback(tgToken, callbackQueryId, 'সার্ভারে সাময়িক ত্রুটি হয়েছে।', true);
+  } catch (err) {
+    if (dedupReserved && !patchSucceeded) {
+      await releaseDedupLock(baseSupabaseUrl, sbHeaders, callbackQueryId);
+    }
+    console.error(
+      '[api/telegram-webhook] Unhandled error for order:',
+      orderId,
+      err instanceof Error ? err.message : 'unknown_error',
+    );
+    await answerCallback(
+      tgToken,
+      callbackQueryId,
+      'সার্ভারে সাময়িক ত্রুটি হয়েছে, আবার চেষ্টা করুন।',
+      true,
+    );
     return res.status(500).json({ ok: false, message: 'Internal server error' });
   }
 }

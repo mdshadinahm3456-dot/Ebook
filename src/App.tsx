@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { ArrowRight, MessageCircle } from 'lucide-react';
 import { ebookConfig, type PackageOption } from './config/ebookConfig';
 import type { ConfirmedOrderData } from './types/order';
@@ -109,8 +109,19 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: prefersReduced ? 'auto' : 'smooth' });
   };
 
-  const handleOrderUpdated = (updatedOrder: ConfirmedOrderData) => {
+  const handleOrderUpdated = useCallback((updatedOrder: ConfirmedOrderData) => {
     setConfirmedOrder((prev) => {
+      if (
+        prev &&
+        prev.orderId === updatedOrder.orderId &&
+        prev.orderStatus === updatedOrder.orderStatus &&
+        prev.paymentStatus === updatedOrder.paymentStatus &&
+        prev.deliveryStatus === updatedOrder.deliveryStatus &&
+        prev.statusUpdatedAt === updatedOrder.statusUpdatedAt
+      ) {
+        return prev;
+      }
+
       const merged: ConfirmedOrderData = {
         ...(prev ?? {}),
         ...updatedOrder,
@@ -130,7 +141,7 @@ export default function App() {
       }
       return merged;
     });
-  };
+  }, []);
 
   const handleReturnHome = () => {
     try {
